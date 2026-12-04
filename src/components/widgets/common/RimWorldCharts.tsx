@@ -57,7 +57,9 @@ const chartColors = {
 const chartOptions = {
   responsive: true,
   maintainAspectRatio: false,
-  resizeDelay: 20,
+  // Chart.js leaves delayed resize updates pending after destroy().
+  // Update synchronously so switching tabs cannot update a detached canvas.
+  resizeDelay: 0,
   plugins: {
     legend: {
       position: 'top' as const,
@@ -79,8 +81,6 @@ const chartOptions = {
       },
     },
   },
-  // 2. REMOVED: onResize function (This was causing the crash loop)
-
   animation: {
     duration: 0,
   },
