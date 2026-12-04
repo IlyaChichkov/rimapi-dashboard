@@ -1,183 +1,139 @@
-// src/services/sseService.ts
-
 type SseListener = (event: MessageEvent) => void;
-type StatusListener = (status: 'connecting' | 'connected' | 'disconnected') => void;
+type ConnectionStatus = 'connecting' | 'connected' | 'disconnected';
+type StatusListener = (status: ConnectionStatus) => void;
 type EventCountListener = (count: number) => void;
 
 class SseService {
     private static instance: SseService;
     private eventSource: EventSource | null = null;
-    
-    // Stores the user callbacks
-    private listeners: { [event: string]: SseListener[] } = {};
-    
-    // Stores the actual wrapper functions attached to the EventSource (to prevent duplicates)
-    private eventSourceListeners: { [event: string]: (e: MessageEvent) => void } = {};
-    
+    private listeners: Record<string, SseListener[]> = {};
+    private eventSourceListeners: Record<string, (event: MessageEvent) => void> = {};
     private statusListeners: StatusListener[] = [];
     private eventCountListeners: EventCountListener[] = [];
-    
-    private connectionStatus: 'connecting' | 'connected' | 'disconnected' = 'disconnected';
+    private connectionStatus: ConnectionStatus = 'disconnected';
     private eventCount = 0;
-    private apiUrl = "http://localhost:8765/api/v1";
-
-    private constructor() {
-        // Singleton
-    }
+    private apiUrl = 'http://localhost:8765/api/v1';
+    private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    private shouldReconnect = false;
 
     public static getInstance(): SseService {
-        if (!SseService.instance) {
-            SseService.instance = new SseService();
-        }
+        if (!SseService.instance) SseService.instance = new SseService();
         return SseService.instance;
     }
 
-    public setApiUrl(url: string) {
-        this.apiUrl = url.replace(/\/+$/, ""); // trim trailing slash
-    }
+    public setApiUrl(url: string) { this.apiUrl = url.trim().replace(/\/+$/, ''); }
+    public getApiUrl() { return this.apiUrl; }
+    public getReadyState() { return this.eventSource?.readyState ?? -1; }
+    public getStatus() { return this.connectionStatus; }
+    public getEventCount() { return this.eventCount; }
 
-    public getApiUrl(): string {
-        return this.apiUrl;
-    }
-
-    public getReadyState(): number {
-        return this.eventSource?.readyState ?? -1;
+    private cancelReconnect() {
+        if (this.reconnectTimer !== null) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
     }
 
     public disconnect() {
-        if (this.eventSource) {
-            console.log("[SSE] Disconnecting...");
-            this.eventSource.close();
-            this.eventSource = null;
-        }
+        this.shouldReconnect = false;
+        this.cancelReconnect();
+        const source = this.eventSource;
+        this.eventSource = null;
         this.eventSourceListeners = {};
+        source?.close();
         this.setConnectionStatus('disconnected');
     }
 
     public connect() {
-        if (!this.apiUrl) {
-            console.warn("[SSE] API URL not set, connection aborted.");
-            return;
-        }
-
-        if (this.eventSource && this.eventSource.readyState !== EventSource.CLOSED) {
-            return;
-        }
-
+        if (!this.apiUrl) return;
+        this.shouldReconnect = true;
+        this.cancelReconnect();
+        if (this.eventSource && this.eventSource.readyState !== EventSource.CLOSED) return;
         this.setConnectionStatus('connecting');
-        const sseUrl = `${this.apiUrl}/events`;
-        
-        console.log(`[SSE] Connecting to ${sseUrl}...`);
-
+        let source: EventSource;
         try {
-            this.eventSource = new EventSource(sseUrl);
-        } catch (e) {
-            console.error("[SSE] Failed to create EventSource:", e);
+            source = new EventSource(`${this.apiUrl}/events`);
+        } catch {
             this.setConnectionStatus('disconnected');
+            this.scheduleReconnect();
             return;
         }
-
-        this.eventSource.onopen = () => {
-            console.log("[SSE] Connected!");
+        this.eventSource = source;
+        this.eventSourceListeners = {};
+        source.onopen = () => {
+            if (this.eventSource !== source) return;
+            Object.keys(this.listeners).forEach(event => this.attachListenerToEventSource(event));
             this.setConnectionStatus('connected');
         };
-
-        // 1. CRITICAL FIX: Handle generic messages (events without a name)
-        this.eventSource.onmessage = (e) => {
-            // console.log("[SSE] Generic message received", e.data);
+        source.onmessage = event => {
+            if (this.eventSource !== source) return;
             this.incrementEventCount();
-            this.internalDispatch('message', e);
+            this.internalDispatch('message', event);
         };
-
-        this.eventSource.onerror = (error) => {
-            console.error('[SSE] Connection error:', error);
-            this.setConnectionStatus('disconnected');
-            this.eventSource?.close();
+        source.onerror = () => {
+            if (this.eventSource !== source) return;
             this.eventSource = null;
             this.eventSourceListeners = {};
-            
-            // Retry logic
-            setTimeout(() => {
-                console.log("[SSE] Attempting reconnect...");
-                this.connect();
-            }, 5000);
+            source.close();
+            this.setConnectionStatus('disconnected');
+            this.scheduleReconnect();
         };
+        Object.keys(this.listeners).forEach(event => this.attachListenerToEventSource(event));
+    }
 
-        // Re-attach all native listeners to the new EventSource instance
-        Object.keys(this.listeners).forEach(event => {
-            this.attachListenerToEventSource(event);
-        });
+    private scheduleReconnect() {
+        if (!this.shouldReconnect || this.reconnectTimer !== null) return;
+        this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            if (this.shouldReconnect) this.connect();
+        }, 5000);
     }
 
     private attachListenerToEventSource(event: string) {
-        // 'message' is handled by .onmessage above, so we skip it here
-        if (event === 'message' || !this.eventSource || this.eventSourceListeners[event]) {
-            return;
-        }
-
-        // Create a wrapper that acts as the bridge between native EventSource and our listeners
-        const handler = (e: MessageEvent) => {
-            console.log(`[SSE] Received named event: ${event}`);
+        const source = this.eventSource;
+        if (event === 'message' || !source || source.readyState === EventSource.CLOSED || this.eventSourceListeners[event]) return;
+        const handler = (message: MessageEvent) => {
+            if (this.eventSource !== source) return;
             this.incrementEventCount();
-            this.internalDispatch(event, e);
+            this.internalDispatch(event, message);
         };
-
-        // Store it so we don't attach it twice for the same event type
         this.eventSourceListeners[event] = handler;
-        this.eventSource.addEventListener(event, handler);
+        source.addEventListener(event, handler as EventListener);
     }
 
-    private setConnectionStatus(status: 'connecting' | 'connected' | 'disconnected') {
-        if (this.connectionStatus !== status) {
-            this.connectionStatus = status;
-            this.statusListeners.forEach(listener => listener(status));
-        }
+    private setConnectionStatus(status: ConnectionStatus) {
+        if (this.connectionStatus === status) return;
+        this.connectionStatus = status;
+        this.statusListeners.forEach(listener => listener(status));
     }
 
     private incrementEventCount() {
         this.eventCount++;
         this.eventCountListeners.forEach(listener => {
-            try {
-                listener(this.eventCount);
-            } catch (e) {
-                console.error('[SSE] Error in event count listener:', e);
-            }
+            try { listener(this.eventCount); }
+            catch (error) { console.error('[SSE] Error in event count listener:', error); }
         });
     }
 
-    private internalDispatch(event: string, messageEvent: MessageEvent) {
-        const listeners = this.listeners[event];
-        if (listeners) {
-            listeners.forEach(listener => {
-                try {
-                    listener(messageEvent);
-                } catch (e) {
-                    console.error(`[SSE] Error in listener for event "${event}":`, e);
-                }
-            });
-        }
+    private internalDispatch(event: string, message: MessageEvent) {
+        this.listeners[event]?.slice().forEach(listener => {
+            try { listener(message); }
+            catch (error) { console.error(`[SSE] Error in listener for "${event}":`, error); }
+        });
     }
 
-    // --- Public API ---
-
     public addEventListener(event: string, listener: SseListener) {
-        if (!this.listeners[event]) {
-            this.listeners[event] = [];
-        }
-        this.listeners[event].push(listener);
-
-        // If connected, immediately tell EventSource to listen for this specific event string
-        if (event !== 'message' && this.eventSource && this.eventSource.readyState === EventSource.OPEN) {
-            this.attachListenerToEventSource(event);
-        }
+        if (!this.listeners[event]) this.listeners[event] = [];
+        if (!this.listeners[event].includes(listener)) this.listeners[event].push(listener);
+        // EventSource supports subscriptions before its connection opens.
+        this.attachListenerToEventSource(event);
     }
 
     public removeEventListener(event: string, listener: SseListener) {
-        if (this.listeners[event]) {
-            this.listeners[event] = this.listeners[event].filter(l => l !== listener);
-            
-            // Optional: If no listeners remain for this event, we could remove the native listener 
-            // from EventSource to save memory, but it's not strictly necessary.
+        this.listeners[event] = this.listeners[event]?.filter(candidate => candidate !== listener) || [];
+        if (!this.listeners[event].length && this.eventSourceListeners[event]) {
+            this.eventSource?.removeEventListener(event, this.eventSourceListeners[event] as EventListener);
+            delete this.eventSourceListeners[event];
         }
     }
 
@@ -185,31 +141,17 @@ class SseService {
         this.statusListeners.push(listener);
         listener(this.connectionStatus);
     }
-
     public removeStatusListener(listener: StatusListener) {
-        this.statusListeners = this.statusListeners.filter(l => l !== listener);
+        this.statusListeners = this.statusListeners.filter(candidate => candidate !== listener);
     }
-
-    public getStatus(): 'connecting' | 'connected' | 'disconnected' {
-        return this.connectionStatus;
-    }
-
-    public getEventCount(): number {
-        return this.eventCount;
-    }
-
     public addEventCountListener(listener: EventCountListener) {
         this.eventCountListeners.push(listener);
         listener(this.eventCount);
     }
-
     public removeEventCountListener(listener: EventCountListener) {
-        this.eventCountListeners = this.eventCountListeners.filter(l => l !== listener);
+        this.eventCountListeners = this.eventCountListeners.filter(candidate => candidate !== listener);
     }
-
-    public testIncrementCount() {
-        this.incrementEventCount();
-    }
+    public testIncrementCount() { this.incrementEventCount(); }
 }
 
 export const sseService = SseService.getInstance();
