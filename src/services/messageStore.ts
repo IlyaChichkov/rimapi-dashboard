@@ -22,12 +22,7 @@ class MessageStore {
         sseService.addEventListener('letter_received', this.handleLetterReceived);
         sseService.addEventListener('message_received', this.handleMessageReceived);
         
-        sseService.addEventListener('game_loaded', this.handleGameStateReceived);
-        sseService.addEventListener('new_game_created', this.handleGameStateReceived);
-        sseService.addEventListener('exit_to_menu', this.handleGameStateReceived);
-        sseService.addEventListener('game_saved', this.handleGameStateReceived);
-        sseService.addEventListener('settings_changed', this.handleGameStateReceived);
-        sseService.addEventListener('storyteller_changed', this.handleGameStateReceived);
+        sseService.addEventListener('game_state', this.handleGameStateReceived);
     }
 
     public static getInstance(): MessageStore {
@@ -44,9 +39,9 @@ class MessageStore {
             const newMessage: Message = {
                 id: `msg-${this.nextId++}`,
                 type: 'letter',
-                label: data.label || 'Letter',
-                text: data.letter.label || JSON.stringify(data),
-                tags: [data.letter.def],
+                label: data.letter?.label || data.label || 'Letter',
+                text: data.letter?.label || JSON.stringify(data),
+                tags: data.letter?.def ? [data.letter.def] : [],
                 timestamp: Date.now(),
             };
 
@@ -68,8 +63,8 @@ class MessageStore {
                 id: `msg-${this.nextId++}`,
                 type: 'message',
                 label: data.label || 'Message',
-                text: data.message.text || JSON.stringify(data),
-                tags: [data.letter.def],
+                text: data.message?.text || JSON.stringify(data),
+                tags: data.message?.def ? [data.message.def] : [],
                 timestamp: Date.now(),
             };
             this.addMessage(newMessage);
@@ -81,19 +76,18 @@ class MessageStore {
 
     private handleGameStateReceived = (event: MessageEvent) => {
         try {
-            const data = JSON.parse(event.data);
-            console.log('Message: ', data)
-            const newMessage: Message = {
+            const payload = JSON.parse(event.data);
+            if (!payload.event_type) return;
+            this.addMessage({
                 id: `msg-${this.nextId++}`,
                 type: 'message',
-                label: data.label || 'Message',
-                text: data.message.text || JSON.stringify(data),
+                label: 'Game',
+                text: payload.event_type.replace(/_/g, ' ') + (payload.data?.filename ? `: ${payload.data.filename}` : ''),
                 tags: [],
                 timestamp: Date.now(),
-            };
-            this.addMessage(newMessage);
+            });
         } catch (error) {
-            console.error('Error handling message_received event:', error);
+            console.error('Error handling game_state event:', error);
         }
     };
 

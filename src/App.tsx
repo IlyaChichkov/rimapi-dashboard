@@ -1,5 +1,4 @@
-// src/App.tsx
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import RimWorldDashboard from './features/dashboard/Dashboard';
 import ApiConfig from './features/api-config/ApiConfig';
 import StartGameScreen from './features/api-config/StartGameScreen';
@@ -12,162 +11,141 @@ import { sseService } from './services/sseService';
 import { rimworldApi, setApiBaseUrl } from './services/rimworldApi';
 import { AutoRefreshProvider } from './components/context/AutoRefreshContext';
 
-type GameStatus = 'checking' | 'menu' | 'playing' | 'api_error';
+type GameStatus = 'checking' | 'menu' | 'playing' | 'loading' | 'api_error';
+const DEFAULT_URL = 'http://localhost:8765/api/v1';
 
 function App() {
-  const [apiUrl, setApiUrl] = useState<string>('');
-  const [isConfigured, setIsConfigured] = useState(false);
+  const [apiUrl, setApiUrl] = useState(() => localStorage.getItem('rimworldApiUrl') || DEFAULT_URL);
+  const [isConfigured, setIsConfigured] = useState(() => Boolean(localStorage.getItem('rimworldApiUrl')));
+  const [connectionAttempt, setConnectionAttempt] = useState(0);
   const [gameStatus, setGameStatus] = useState<GameStatus>('checking');
-
-  // Load configuration on startup
-  useEffect(() => {
-    const savedUrl = localStorage.getItem('rimworldApiUrl');
-    if (savedUrl) {
-      setApiUrl(savedUrl);
-      setApiBaseUrl(savedUrl);
-      sseService.setApiUrl(savedUrl);
-      setIsConfigured(true);
-    } else {
-
-      // TODO: change to selected URL
-      setApiUrl('http://localhost:8765/api/v1');
-    }
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const stateRequest = useRef(0);
+  const connectionGeneration = useRef(0);
+  const loadStartedAt = useRef<number | null>(null);
+  const invalidateConnection = useCallback(() => {
+    ++stateRequest.current;
+    ++connectionGeneration.current;
   }, []);
 
-  // Check state via REST API
   const checkGameState = useCallback(async () => {
-    setGameStatus(prev => (prev === 'api_error' || prev === 'checking') ? 'checking' : prev);
-
+    const requestId = ++stateRequest.current;
     try {
       const state = await rimworldApi.fetchGameState();
-      if (state) {
-        // Relax the rule. If the server is in ANY state other than "Entry",
-        // we should mount the Dashboard and let the Dashboard's own Gatekeeper handle the rest.
-        if (state.program_state !== 'Entry') {
-          setGameStatus('playing');
-        } else {
-          setGameStatus('menu');
-        }
+      if (requestId !== stateRequest.current) return;
+      if (!state || typeof state.program_state !== 'string') {
+        throw new Error('API returned an invalid game state');
+      }
+      setConnectionError(null);
+      if (state.program_state === 'Playing' && state.map_count > 0) {
+        loadStartedAt.current = null;
+        setActionError(null);
+        setGameStatus('playing');
+      } else if (loadStartedAt.current !== null && Date.now() - loadStartedAt.current < 120_000) {
+        setGameStatus('loading');
       } else {
-        setGameStatus('api_error');
+        if (loadStartedAt.current !== null) {
+          loadStartedAt.current = null;
+          setActionError('The colony did not finish loading. Check the game for an error or dialog.');
+        }
+        setGameStatus('menu');
       }
     } catch (error) {
-      console.error("Error checking game state:", error);
+      if (requestId !== stateRequest.current) return;
+      setConnectionError(error instanceof Error ? error.message : 'Unable to reach the RimWorld API');
       setGameStatus('api_error');
     }
   }, []);
 
-  // --- SSE EVENT HANDLING ---
   useEffect(() => {
     if (!isConfigured) return;
-
-    const handleGameStateEvent = (e: MessageEvent) => {
-      // console.log("App: Received SSE 'game_state' Event", e.data); // Optional: comment out to reduce spam
-      try {
-        const payload = JSON.parse(e.data);
-
-        // Extract program_state (handle if it's at the root or inside 'data')
-        const programState = payload.program_state || payload.data?.program_state;
-
-        // GATEKEEPER: If this event doesn't tell us the program state (like a volume change), ignore it!
-        if (!programState) return;
-
-        // Only switch state if we actually have a valid program state
-        if (programState !== 'Entry') {
-          setGameStatus('playing');
-        } else {
-          setGameStatus('menu');
-        }
-      } catch (err) {
-        console.error("Failed to parse SSE payload", err);
-      }
-    };
-    // Listen to specific events
+    ++connectionGeneration.current;
+    setApiBaseUrl(apiUrl);
+    sseService.setApiUrl(apiUrl);
+    const handleGameStateEvent = () => { void checkGameState(); };
+    // Hooks publish game_state; the initial SSE snapshot is named gameState.
     sseService.addEventListener('game_state', handleGameStateEvent);
-
-    // Initial connections
-    checkGameState();
+    sseService.addEventListener('gameState', handleGameStateEvent);
+    void checkGameState();
     sseService.connect();
-
+    // Polling also recovers from missed SSE events and temporary API failures.
+    const interval = setInterval(() => { void checkGameState(); }, 3000);
     return () => {
+      invalidateConnection();
+      clearInterval(interval);
       sseService.removeEventListener('game_state', handleGameStateEvent);
+      sseService.removeEventListener('gameState', handleGameStateEvent);
+      sseService.disconnect();
     };
-  }, [isConfigured, checkGameState]);
+  }, [apiUrl, isConfigured, connectionAttempt, checkGameState, invalidateConnection]);
 
   const handleApiUrlChange = (url: string) => {
-    const cleanUrl = url.replace(/\/$/, '');
+    const cleanUrl = url.trim().replace(/\/+$/, '');
+    invalidateConnection();
     localStorage.setItem('rimworldApiUrl', cleanUrl);
     setApiUrl(cleanUrl);
-    setApiBaseUrl(cleanUrl);
-    sseService.setApiUrl(cleanUrl);
-    sseService.disconnect(); // Disconnect old
-    setIsConfigured(true);
+    setConnectionError(null);
+    setActionError(null);
+    loadStartedAt.current = null;
     setGameStatus('checking');
+    setIsConfigured(true);
+    // An explicit retry must reconnect even when the URL has not changed.
+    setConnectionAttempt(attempt => attempt + 1);
   };
 
   const handleResetConfig = () => {
+    invalidateConnection();
+    loadStartedAt.current = null;
     localStorage.removeItem('rimworldApiUrl');
     sseService.disconnect();
     setIsConfigured(false);
+    setConnectionError(null);
   };
 
-  const handleStartGame = async () => {
+  const runGameAction = async (action: () => Promise<void>) => {
+    const generation = connectionGeneration.current;
+    loadStartedAt.current = Date.now();
+    setActionError(null);
+    setGameStatus('loading');
     try {
-      await rimworldApi.startGame();
-      // We rely on SSE now, but keep a fallback check
-      setTimeout(checkGameState, 8000);
+      await action();
+      if (generation !== connectionGeneration.current) return;
+      void checkGameState();
     } catch (error) {
-      console.error("Failed to start game:", error);
-    }
-  };
-
-  const handleLoadGame = async (saveName: string) => {
-    if (!saveName) return;
-    try {
-      await rimworldApi.loadGame(saveName);
-      // Wait for SSE to trigger the switch
-    } catch (error) {
-      console.error("Failed to trigger load game:", error);
+      // Do not show an old server's action error after a configuration change.
+      if (generation !== connectionGeneration.current) return;
+      loadStartedAt.current = null;
+      setActionError(error instanceof Error ? error.message : 'Unable to load the colony');
+      setGameStatus('menu');
     }
   };
 
   const renderContent = () => {
-    if (!isConfigured) {
-      return <ApiConfig onApiUrlChange={handleApiUrlChange} currentUrl={apiUrl} />;
+    if (!isConfigured || gameStatus === 'api_error') {
+      return <ApiConfig onApiUrlChange={handleApiUrlChange} currentUrl={apiUrl}
+        onResetConfig={handleResetConfig} error={connectionError} />;
     }
-
-    switch (gameStatus) {
-      case 'checking':
-        return <LoadingScreen message="Connecting to RimWorld..." />;
-      case 'api_error':
-        return <ApiConfig onApiUrlChange={handleApiUrlChange} currentUrl={apiUrl} onResetConfig={handleResetConfig} />;
-      case 'menu':
-        return <StartGameScreen onStartQuickGame={handleStartGame} onLoadGame={handleLoadGame} onConfigureApi={handleResetConfig} />;
-      case 'playing':
-        return (
-          <ToastProvider>
-            <AutoRefreshProvider>
-              <RimWorldDashboard
-                apiUrl={apiUrl}
-                onResetConfig={handleResetConfig}
-                onGameStateChange={checkGameState}
-              />
-            </AutoRefreshProvider>
-            <ToastContainer />
-          </ToastProvider>
-        );
-      default:
-        return <ApiConfig onApiUrlChange={handleApiUrlChange} currentUrl={apiUrl} onResetConfig={handleResetConfig} />;
+    if (gameStatus === 'checking' || gameStatus === 'loading') {
+      return <LoadingScreen message={gameStatus === 'loading' ? 'Loading colony...' : 'Connecting to RimWorld...'} />;
     }
+    if (gameStatus === 'menu') {
+      return <StartGameScreen
+        onStartQuickGame={() => { void runGameAction(() => rimworldApi.startGame()); }}
+        onLoadGame={name => { if (name.trim()) void runGameAction(() => rimworldApi.loadGame(name.trim())); }}
+        onConfigureApi={handleResetConfig} error={actionError} />;
+    }
+    return (
+      <ToastProvider>
+        <AutoRefreshProvider>
+          <RimWorldDashboard apiUrl={apiUrl} onResetConfig={handleResetConfig} onGameStateChange={checkGameState} />
+        </AutoRefreshProvider>
+        <ToastContainer />
+      </ToastProvider>
+    );
   };
 
-  return (
-    <ImageCacheProvider>
-      <div className="App">
-        {renderContent()}
-      </div>
-    </ImageCacheProvider>
-  );
+  return <ImageCacheProvider><div className="App">{renderContent()}</div></ImageCacheProvider>;
 }
 
 export default App;
