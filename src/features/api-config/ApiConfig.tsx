@@ -1,71 +1,61 @@
 // src/components/ApiConfig.tsx
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import './ApiConfig.css';
 
-const TESTED_MOD_VERSION = "1.6.1";
+const TESTED_MOD_VERSION = "1.12.0";
 
 
 interface ApiConfigProps {
   onApiUrlChange: (url: string) => void;
   currentUrl: string;
   onResetConfig?: () => void;
+  error?: string | null;
 }
 
-const ApiConfig: React.FC<ApiConfigProps> = ({ onApiUrlChange, currentUrl, onResetConfig }) => {
+const ApiConfig: React.FC<ApiConfigProps> = ({ onApiUrlChange, currentUrl, onResetConfig, error }) => {
   const [inputUrl, setInputUrl] = useState(currentUrl);
-  const [isValid, setIsValid] = useState(true);
+  const [connectionError, setConnectionError] = useState<string | null>(error || null);
   const [isTesting, setIsTesting] = useState(false);
 
-  const testConnection = async (url: string): Promise<boolean> => {
+  useEffect(() => { setInputUrl(currentUrl); }, [currentUrl]);
+  useEffect(() => { setConnectionError(error || null); }, [error]);
+
+  const connect = async (input: string) => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10_000);
+    setIsTesting(true);
+    setConnectionError(null);
     try {
-      setIsTesting(true);
-      const testUrl = `${url}/game/state?_=${Date.now()}`;
-      const response = await fetch(testUrl, {
-        cache: 'no-cache',
-        method: 'GET'
-      });
-      return response.ok;
-    } catch {
-      return false;
+      const cleanUrl = input.trim().replace(/\/+$/, '');
+      const url = new URL(cleanUrl);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        throw new Error('Use an HTTP or HTTPS API URL');
+      }
+      const response = await fetch(`${cleanUrl}/game/state`, { cache: 'no-cache', signal: controller.signal });
+      const result = await response.json();
+      if (!response.ok || !result.success || typeof result.data?.program_state !== 'string') {
+        throw new Error(result.errors?.join(', ') || `Invalid API response (HTTP ${response.status})`);
+      }
+      onApiUrlChange(cleanUrl);
+    } catch (error) {
+      setConnectionError(error instanceof Error && error.name === 'AbortError'
+        ? 'Connection timed out. Check that RimWorld is running with RIMAPI.'
+        : error instanceof Error ? error.message : 'Unable to connect to the API');
     } finally {
+      clearTimeout(timeout);
       setIsTesting(false);
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-
-    try {
-      const url = new URL(inputUrl);
-      if (url.protocol === 'http:' || url.protocol === 'https:') {
-        const isConnected = await testConnection(inputUrl);
-        if (isConnected) {
-          onApiUrlChange(inputUrl);
-          setIsValid(true);
-          localStorage.setItem('rimworldApiUrl', inputUrl);
-        } else {
-          setIsValid(false);
-        }
-      } else {
-        setIsValid(false);
-      }
-    } catch {
-      setIsValid(false);
-    }
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    await connect(inputUrl);
   };
 
   const handleUseDefault = async () => {
     const defaultUrl = 'http://localhost:8765/api/v1';
     setInputUrl(defaultUrl);
-
-    const isConnected = await testConnection(defaultUrl);
-    if (isConnected) {
-      onApiUrlChange(defaultUrl);
-      setIsValid(true);
-      localStorage.setItem('rimworldApiUrl', defaultUrl);
-    } else {
-      setIsValid(false);
-    }
+    await connect(defaultUrl);
   };
 
   const handleQuickConnect = (url: string) => {
@@ -94,15 +84,15 @@ const ApiConfig: React.FC<ApiConfigProps> = ({ onApiUrlChange, currentUrl, onRes
               value={inputUrl}
               onChange={(e) => {
                 setInputUrl(e.target.value);
-                setIsValid(true);
+                setConnectionError(null);
               }}
               placeholder="http://localhost:8765/api/v1"
-              className={`ac-input ${!isValid ? 'ac-input-error' : ''}`}
+              className={`ac-input ${connectionError ? 'ac-input-error' : ''}`}
               disabled={isTesting}
             />
-            {!isValid && (
-              <div className="ac-error-message">
-                ❌ Connection failed. Ensure RimWorld is running with RIMAPI.
+            {connectionError && (
+              <div role="alert" className="ac-error-message">
+                {connectionError}
               </div>
             )}
           </div>

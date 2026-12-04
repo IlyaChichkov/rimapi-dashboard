@@ -61,46 +61,52 @@ interface ApiResponse<T> {
   timestamp: string;
 }
 
-async function request<T>(endpoint: string, init: RequestInit = {}): Promise<T | null> {
+async function request<T>(endpoint: string, init: RequestInit = {}): Promise<T> {
   const { signal, cancel } = withTimeout();
   try {
     const res = await fetch(`${API_BASE_URL}${endpoint}`, {
+      ...init,
       mode: "cors",
       signal,
-      ...init,
-      headers: {
-        ...(init.headers || {}),
-      },
     });
-
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      console.error(`HTTP ${res.status} ${res.statusText} - ${text || "No body"}`);
-      return null;
+    const text = await res.text();
+    let response: ApiResponse<T> | undefined;
+    try {
+      response = text ? JSON.parse(text) : undefined;
+    } catch {
+      throw new Error(`HTTP ${res.status}: Server returned an invalid JSON response`);
     }
-
-    const ct = res.headers.get("content-type") || "";
-    if (ct.includes("application/json")) {
-      const response: ApiResponse<T> = await res.json();
-      
-      if (!response.success) {
-        const errorMsg = response.errors?.join(", ") || "API request failed";
-        console.error(errorMsg);
-        return null;
-      }
-      
-      return response.data;
+    if (!res.ok || !response?.success) {
+      const message = response?.errors?.join(", ") || res.statusText || "API request failed";
+      throw new Error(`HTTP ${res.status}: ${message}`);
     }
-
-    return null;
+    return response.data;
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') {
+      throw new Error(`API request timed out after ${DEFAULT_TIMEOUT_MS / 1000} seconds`);
+    }
+    throw error;
   } finally {
     cancel();
   }
 }
 
 const getJson = <T>(endpoint: string) => request<T>(endpoint);
-const postNoBody = (endpoint: string) =>
-  request<void>(endpoint, { method: "POST" });
+const postNoBody = (endpoint: string) => request<void>(endpoint, { method: "POST" });
+
+export interface GameMap {
+  id: number;
+  index: number;
+  is_player_home: boolean;
+}
+
+export async function resolveMapId(mapId?: number): Promise<number> {
+  if (mapId !== undefined) return mapId;
+  const maps = await getJson<GameMap[]>('/maps');
+  const map = maps.find(candidate => candidate.is_player_home) || maps[0];
+  if (!map) throw new Error('No colony map is loaded');
+  return map.id;
+}
 
 // -----------------------------
 // Validators / normalizers
@@ -110,6 +116,7 @@ const ensureArray = <T>(val: unknown): T[] => (Array.isArray(val) ? (val as T[])
 const validateGameState = (data: unknown): any => {
   const d = (data ?? {}) as Record<string, any>;
   return {
+    ...d,
     game_time: d.game_time ?? "Unknown",
     time_speed: d.time_speed ?? "Unknown",
     weather: d.weather ?? "Unknown",
@@ -300,26 +307,12 @@ const validateResearchFinished = (data: unknown): ResearchFinished => {
 // -----------------------------
 
 // Updated postJson to handle new API response format
-async function postJson<T>(path: string, body: any): Promise<T> {
-  const res = await fetch(`${API_BASE_URL}${path}`, {
+async function postJson<T>(path: string, body: unknown): Promise<T> {
+  return request<T>(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`HTTP ${res.status}: ${text}`);
-  }
-  
-  const response: ApiResponse<T> = await res.json();
-  
-  if (!response.success) {
-    const errorMsg = response.errors?.join(", ") || "API request failed";
-    throw new Error(errorMsg);
-  }
-  
-  return response.data;
 }
 
 // Read a File -> base64 (no data:... prefix)
@@ -436,7 +429,7 @@ export const selectAndViewColonist = async (
 ): Promise<void> => {
   try {
     const colonistData = await getJson<{ position?: { x: number; y: number; z: number } }>(
-      `/colonist?id=${colonistId}&fields=position`,
+      `/colonist?id=${colonistId}`,
     );
 
     if (!colonistData?.position) {
@@ -460,10 +453,13 @@ export const selectAndViewColonist = async (
 // Aggregated fetch
 // -----------------------------
 export const fetchRimWorldData = async (): Promise<RimWorldData> => {
-  const timestamp = Date.now();
+  const gameState = await getJson<GameState>("/game/state");
+  if (gameState.program_state !== 'Playing' || !(gameState.map_count > 0)) {
+    return { gameState: validateGameState(gameState), colonists: [] };
+  }
+  const mapId = await resolveMapId();
 
   const [
-    gameState,
     colonistsResp,
     colonistsDetailedRaw,
     resourcesRaw,
@@ -476,18 +472,17 @@ export const fetchRimWorldData = async (): Promise<RimWorldData> => {
     researchSummaryRaw,
     modsInfoRaw,
   ] = await Promise.all([
-    getJson<GameState>("/game/state"),
-    getJson<Colonist[]>("/colonists?fields=id,name,gender,age,health,mood"),
+    getJson<Colonist[]>("/colonists"),
     getJson<ColonistDetailed[]>("/colonists/detailed"),
-    getJson<ResourceSummary>("/resources/summary?map_id=0"),
-    getJson<CreaturesSummary>("/map/creatures/summary?map_id=0"),
-    getJson<PowerInfo>(`/map/power/info?map_id=0&_=${timestamp}`),
+    getJson<ResourceSummary>(`/resources/summary?map_id=${mapId}`),
+    getJson<CreaturesSummary>(`/map/creatures/summary?map_id=${mapId}`),
+    getJson<PowerInfo>(`/map/power/info?map_id=${mapId}`),
     getJson<DatetimeCategory>("/datetime?at=current_map"),
-    getJson<WeatherCategory>("/map/weather?map_id=0"),
+    getJson<WeatherCategory>(`/map/weather?map_id=${mapId}`),
     getJson<ResearchProgress>("/research/progress"),
     getJson<ResearchFinished>("/research/finished"),
     getJson<ResearchSummary>("/research/summary"),
-    getJson<ModInfo[]>("/mods/info"),
+    getJson<ModInfo[]>("/mods/list"),
   ]);
 
   return {
@@ -510,8 +505,8 @@ export const fetchRimWorldData = async (): Promise<RimWorldData> => {
 // Thin endpoint wrappers
 // -----------------------------
 export const rimworldApi = {
-  async getResourcesStored(mapId: number = 0): Promise<ResourcesData> {
-    const data = await getJson<ResourcesData>(`/resources/stored?map_id=${mapId}`);
+  async getResourcesStored(mapId?: number): Promise<ResourcesData> {
+    const data = await getJson<ResourcesData>(`/resources/stored?map_id=${await resolveMapId(mapId)}`);
     return data as ResourcesData;
   },
 
@@ -523,7 +518,7 @@ export const rimworldApi = {
 
   async getPawns(): Promise<Colonist[]> {
     const response = await getJson<Colonist[]>(
-      "/colonists?fields=id,name,gender,age",
+      "/colonists",
     );
     return validateColonists(response);
   },
@@ -539,7 +534,7 @@ export const rimworldApi = {
     pawnId: string,
   ): Promise<{ success: boolean }> {
     await postNoBody(
-      `/jobs/make/equip?item_type=${encodeURIComponent(itemType)}&map_id=0&pawn_id=${encodeURIComponent(
+      `/jobs/make/equip?item_type=${encodeURIComponent(itemType)}&map_id=${await resolveMapId()}&pawn_id=${encodeURIComponent(
         pawnId,
       )}&item_id=${encodeURIComponent(itemId)}`,
     );
@@ -585,7 +580,7 @@ export const rimworldApi = {
 
   async setStuffColor(name: string, hex: string): Promise<void> {
     const cleanHex = hex.replace(/^#/, '');
-    await postJson('/stuff/color', {
+    await postJson('/dev/stuff/color', {
       name,
       hex: cleanHex,
     });
@@ -609,7 +604,7 @@ export const rimworldApi = {
   },
 
   async loadGame(name: string): Promise<void> {
-    await postNoBody(`/game/load?name=${encodeURIComponent(name)}`);
+    await postJson('/game/load', { file_name: name });
   },
 
   async fetchPlayerFaction(): Promise<PlayerFaction | null> {
@@ -661,9 +656,9 @@ export const rimworldApi = {
     return data || [];
   },
 
-async getMapOres(mapId: number = 0): Promise<MapOresResponse | null> {
+async getMapOres(mapId?: number): Promise<MapOresResponse | null> {
         // 1. Use the INNER data type for the generic
-        const data = await getJson<MapOresData>(`/map/ore?map_id=${mapId}`);
+        const data = await getJson<MapOresData>(`/map/ore?map_id=${await resolveMapId(mapId)}`);
         
         if (!data) return null;
 
@@ -674,10 +669,10 @@ async getMapOres(mapId: number = 0): Promise<MapOresResponse | null> {
         };
     },
 
-  async getFogGrid(mapId: number = 0): Promise<FogResponse | null> {
+  async getFogGrid(mapId?: number): Promise<FogResponse | null> {
     
     // 1. Get the raw data (FogData)
-        const data = await getJson<FogData>(`/map/fog-grid?map_id=${mapId}`);
+        const data = await getJson<FogData>(`/map/fog-grid?map_id=${await resolveMapId(mapId)}`);
         
         if (!data) return null;
 

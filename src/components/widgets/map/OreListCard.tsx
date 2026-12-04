@@ -35,8 +35,8 @@ const OreListCard: React.FC = () => {
         try {
             if (!oreData) setLoading(true);
             const [oreRes, fogRes] = await Promise.all([
-                rimworldApi.getMapOres(0),
-                rimworldApi.getFogGrid(0)
+                rimworldApi.getMapOres(),
+                rimworldApi.getFogGrid()
             ]);
 
             if (oreRes?.success) setOreData(oreRes.data);
